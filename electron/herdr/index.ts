@@ -40,6 +40,7 @@ import { grokHistoryCopy, grokSessionTitle, grokSessionsFor } from './grok-histo
 import { AgySessions, agyConversations, agyDataDirs, agyIndexEntry, agySessionTitle, findAgyTranscript } from './agy-session';
 import { listFolders, makeFolder, paneFilePath, withTypedFolder, wslFolderHere, wslGuestFolder } from './files';
 import { HerdrWorkspaceDirs, normalizeWorkspaceDirs, withAddDirs } from './workspace-dirs';
+import type { GitPrefs } from '../gitPrefs';
 import { GitRepoCache, HerdrWorktreeSettings, makeWorktree, normalizeBase, WorktreeError } from './worktree';
 import { macDisplayName } from '../mobile-identity';
 import { sysInfo } from '../legion/sysinfo';
@@ -87,20 +88,20 @@ import {
 } from './pane-health';
 import { OngoingScan, agyLoop, agyScreenCrons, ongoingKind, piGoalBetweenRounds, PI_GOAL_GAP_MS, type OngoingDetail, type OngoingLoop } from './keep-going';
 import { HerdrReplies, type RepliesWriter } from './replies';
-import { HerdrRecaps, RECAP_TAIL_ITEMS, type HerdrRecap, type RecapSkip, type RecapWriter } from './recap';
+import { HerdrRecaps, RECAP_HEAD_BYTES, RECAP_HEAD_ITEMS, RECAP_TAIL_ITEMS, type HerdrRecap, type RecapSkip, type RecapWriter } from './recap';
 import { checkpointFor, HerdrCheckpoints, type CheckpointChanges } from './checkpoints';
 import { agyRewindKeys, agyRowMatches, agySelectedRow, checkpointWindow, chatTurns, forkClaude, forkCodex, forkPi, forkPiTail, rewindPoints, type RewindMode, type RewindPoint } from './rewind';
 import { legacyCount, migrate, migrationPlan, settledPlan, type MigrateDeps, type MigrateSkipped, type MigrateState, type MoveWorkspace } from './migrate';
 import { AgentExits, backgroundWork, claimSweep, followKeepsAwake, herdrSharedDir, HerdrSleep, parsePs, pickSleepable, pidAlive, sideFolderMtime, sleepLimit, wakeTarget } from './sleep';
 import { alertText, type AlertSnapshot } from './alert-text';
 import { askTitle, PaneTurnTitles, readLatestTurn, TurnTitles, type TurnSummarizer } from './turn-title';
-import { permissionPrompt } from './prompt';
+import { alertAsk, permissionPrompt } from './prompt';
 import { HerdrScreenStream, screenReleaseRequest, screenSizeRequest } from './screen';
 import { launchUrl, openableUrl, openUrlHere } from './open-url';
 import { forgetOpened, markOpened, pruneOpened, readOpened, SPAWNED_FILE, SPAWNED_MAX } from './opened';
 import { coreFirst, homeWorkspace, listWorkspaces, sendTask, taskLine, type TaskAgent, type TaskResult } from './task';
 import { keepWorkspaceParams } from './keep-workspace';
-import { agentSkillDirs, installManagedSkill, installSendSkill, removeManagedSkill, SEND_SKILL_NAME } from './send-skill';
+import { agentSkillDirs, agySkillDirs, installManagedSkill, installSendSkill, removeManagedSkill, SEND_SKILL_NAME } from './send-skill';
 import { PiLiveFollow, piSessionIdOf, readPiPidSession, syncPiLiveExtensions } from './pi-live';
 import { SWARM_SKILL, SWARM_SKILL_NAME } from '../swarm/skill';
 import { LEAD_SKILL, LEAD_SKILL_NAME } from '../lead/skill';
@@ -456,6 +457,7 @@ export interface HerdrOptions {
     newWorkspacesOnTui?: () => boolean;
     /** Settings → Projects → "Worktree folder" on this computer (worktrees-dir.ts worktreesDirOverride); '' or none: the script's ~/alma/worktrees. */
     worktreesDir?: () => string;
+    gitPrefs?: () => GitPrefs;
     /** Writes the replies a finished turn suggests (the tool model; replies.ts); without it clients fall back to their own. */
     writeReplies?: RepliesWriter;
     /** Settings → Chat → Auto suggestions (chat.autoSuggestions.enabled, repliesOn); off, no replies are suggested. */
@@ -1508,6 +1510,7 @@ export class HerdrService {
                 cwd,
                 base,
                 machine,
+                git: this.options.gitPrefs?.(),
                 worktreesDir: machine ? null : (this.options.worktreesDir?.() ?? null),
                 exec: this.core?.machineExec ?? null,
                 onStep: progress ? s => say(s.step, s.detail) : undefined,
@@ -1805,7 +1808,11 @@ export class HerdrService {
     private workspaceGone(paneId: string): boolean {
         const p = this.paneSession(paneId);
         const cwd = p?.foreground_cwd || p?.cwd;
-        if (!cwd || fs.existsSync(cwd)) return false;
+        // A folder on another machine (a WSL distro, ssh) is none here, and
+        // that is no sign that it was deleted.
+        if (!cwd || machineOf(fromCoreId(paneId)) || !path.isAbsolute(cwd) || /^[\\/]{2}wsl(\.localhost|\$)[\\/]/i.test(cwd)) return false;
+        if (fs.existsSync(cwd)) return false;
+        console.log(`[HerdrFollow] ${paneId}: its folder is gone, no longer followed`);
         this.watches.unwatch(paneId);
         return true;
     }
@@ -1989,7 +1996,9 @@ export class HerdrService {
             /* a transcript that isn't one file: its items' times say it */
         }
         const items = found.transcript.readBefore(-1, RECAP_TAIL_ITEMS).items;
-        const done = await this.recaps.ensure(session, items, { now: Date.now(), lastActivity, status: this.paneStatus(paneId) });
+        // What the session is for is in its first messages, long gone from the tail.
+        const head = () => found.transcript.readHead(RECAP_HEAD_ITEMS, RECAP_HEAD_BYTES);
+        const done = await this.recaps.ensure(session, items, { now: Date.now(), lastActivity, status: this.paneStatus(paneId), head });
         return { session_id: session, recaps: this.recaps.of(session), ...done };
     }
 
@@ -2168,7 +2177,7 @@ export class HerdrService {
         if (this.isPaneSnoozed(change.pane_id)) return;
         const prompt = screenText !== null ? permissionPrompt(screenText) : null;
         const snap = this.hub.currentSnapshot() as AlertSnapshot | null;
-        const what = prompt ? prompt.question : 'Needs your input';
+        const what = (screenText !== null && alertAsk(screenText)) || (prompt ? prompt.question : 'Needs your input');
         send({
             paneId: change.pane_id,
             ...alertText(change, snap, what, title),
@@ -5470,7 +5479,7 @@ export function defaultAgentOf(options: Pick<HerdrOptions, 'defaultAgent'>): Tas
 export function syncAgentSkills(on: boolean, dirs?: string[], off: readonly string[] = []): string[] {
     // pi/omp's extension that shows replies as they are written (pi-live.ts), with the skills' setting; not when a test names the folders.
     const pi = dirs ? [] : syncPiLiveExtensions(on);
-    const done = syncSkills(on, dirs ?? agentSkillDirs(), off);
+    const done = syncSkills(on, dirs ?? [...agentSkillDirs(), ...agySkillDirs()], off);
     return [...done, ...pi];
 }
 
@@ -6550,7 +6559,8 @@ export function registerHerdrRoutes(app: Application, options: HerdrOptions): vo
         const file = svc.images.file(String(req.params.name));
         if (!file || !fs.existsSync(file)) return res.status(404).end();
         res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
-        res.sendFile(file);
+        // The data folder may be below a dot folder (~/.local/share/alma).
+        res.sendFile(file, { dotfiles: 'allow' });
     });
 
     // The subfolders of a folder on this computer, for choosing where a new
@@ -7192,6 +7202,7 @@ async function serveChatStream(svc: HerdrService, ws: WebSocket, url: URL): Prom
             for (const item of seed) {
                 if (item.tool && !item.tool.done) tools.set(item.tool.id, item);
             }
+            transcript.keepSaid(tools, seed);
             watchAgents(seed);
             piLive?.finished(seed);
         } catch {

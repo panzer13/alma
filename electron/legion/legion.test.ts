@@ -289,6 +289,17 @@ describe('LegionService', () => {
         expect(herdr).toEqual([{ args: ['--model', 'opus'], reasoningEffort: 'max' }]);
     });
 
+    it('takes a callsign in any language, not one a command would misread (X: KoKoQwQ46)', () => {
+        expect(svc.recruit({ role: 'eng', agent: 'claude', callsign: ' 小明 ' }).callsign).toBe('小明');
+        expect(svc.recruit({ role: 'eng', agent: 'claude', callsign: 'Éloïse-2' }).callsign).toBe('éloïse-2');
+        expect(svc.updateUnit({ unit: 'éloïse-2', callsign: 'たろう' }).callsign).toBe('たろう');
+        expect(() => svc.updateUnit({ unit: 'たろう', callsign: '小明' })).toThrow(/小明 is already on the roster/);
+        for (const bad of ['小 明', '小/明', '小:明', '-明', '1号', '"明"', '明\n明', '明'.repeat(25)]) {
+            expect(() => svc.recruit({ role: 'eng', agent: 'claude', callsign: bad })).toThrow(/a callsign is up to 24 letters/);
+            expect(() => svc.updateUnit({ unit: 'たろう', callsign: bad })).toThrow(/a callsign is up to 24 letters/);
+        }
+    });
+
     it('deploys into a new commander chat and debriefs to a win with promotions', async () => {
         const s = await svc.scaffold({ projectId: 'p1', template: 'light' });
         svc.updateSquad({ squad: s.id, objectives: ['true', { cmd: 'test -f go.mod', dir: 'server' }] });
@@ -642,5 +653,41 @@ describe('LegionService: the battle', () => {
         svc.plan({ op: d.op.id, plan: { rounds: [{ title: 'R1', tasks: [{ callsign: eng.callsign, what: 'probe' }] }] } });
         await svc.spawn({ op: d.op.id, callsign: eng.callsign, text: 'probe' });
         expect(spawned.at(-1)).toMatchObject({ agent: 'codex', model: 'gpt-5', effort: 'high' });
+    });
+
+    it('supports opencode across recruit, update, scaffold, brief, and spawn', async () => {
+        const s2 = new LegionService({
+            file: path.join(dir, 'opencode.json'),
+            host: { ...host(), installedAgents: async () => ['omp', 'opencode'] },
+            now: () => now,
+            tickMs: 60_000,
+        });
+        try {
+            const recruited = s2.recruit({ role: 'eng', agent: 'opencode', callsign: 'omega', model: 'anthropic/claude-sonnet-5-5' });
+            expect(recruited).toMatchObject({ agent: 'opencode', model: 'anthropic/claude-sonnet-5-5' });
+
+            s2.updateUnit({ unit: 'omega', agent: 'claude', effort: 'high' });
+            const updated = s2.updateUnit({ unit: 'omega', agent: 'opencode' });
+            expect(updated.agent).toBe('opencode');
+            expect(updated.effort).toBeUndefined();
+
+            const sq = await s2.scaffold({ projectId: 'p1', template: 'light' });
+            expect(sq.scaffold!.scan.agents).toEqual(['omp', 'opencode']);
+            const rev = sq.slots.find(sl => sl.unit?.role === 'rev')!.unit!;
+            expect(rev.agent).toBe('opencode');
+
+            s2.updateSquad({ squad: sq.id, orders: { confirmBrief: false } });
+            s2.updateUnit({ unit: rev.callsign, model: 'openai/gpt-5' });
+            const d = await s2.deploy({ squad: sq.id, task: 'Review patch', lead: 'herdr:hc:t1', self: true });
+            expect(d.brief).toContain('OpenCode · openai/gpt-5');
+
+            s2.plan({ op: d.op.id, plan: { rounds: [{ title: 'R1', tasks: [{ callsign: rev.callsign, what: 'review' }] }] } });
+            await s2.spawn({ op: d.op.id, callsign: rev.callsign, text: 'review' });
+            const body = spawned.at(-1)!;
+            expect(body).toMatchObject({ agent: 'opencode', model: 'openai/gpt-5' });
+            expect(body.effort).toBeUndefined();
+        } finally {
+            s2.stop();
+        }
     });
 });

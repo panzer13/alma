@@ -54,6 +54,8 @@ export interface ModelCapabilities {
     acpEffortLevels?: string[];
     /** ACP: the agent offers a Fast switch for the model (codex-acp "fast-mode"); the chat's Fast goes to it */
     acpFastMode?: boolean;
+    /** ACP: it offers Ultrafast above Fast; false: a session had none, whatever Codex's catalog says */
+    acpUltrafast?: boolean;
     /** Service tiers offered beyond the default; 'priority' = Fast mode */
     serviceTiers?: string[];
     /** The tier used when a chat makes no choice (e.g. the plugin's own Fast setting). */
@@ -1468,6 +1470,21 @@ export function calculateCost(
     const totalCost = inputCost + outputCost + cacheReadCost + cacheWriteCost;
 
     return { inputCost, outputCost, cacheReadCost, cacheWriteCost, totalCost };
+}
+
+/**
+ * calculateCost for a usage as Alma records it (usage_records, a message's
+ * metadata.usage): its inputTokens count every token sent, cached ones too.
+ * Those are taken out first, so that each is paid for once. A model without a
+ * cache price of its own pays the input price for them.
+ */
+export function calculateCostOfTotals(usage: TokenUsage, pricing: ModelPricing | undefined): ReturnType<typeof calculateCost> {
+    const read = usage.cachedInputTokens || 0;
+    const write = usage.cacheWriteInputTokens || 0;
+    return calculateCost(
+        { ...usage, inputTokens: Math.max(0, usage.inputTokens - read - write) },
+        pricing && { ...pricing, cacheRead: pricing.cacheRead || pricing.input, cacheWrite: pricing.cacheWrite || pricing.input }
+    );
 }
 
 /**
