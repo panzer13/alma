@@ -409,6 +409,7 @@ func (a *App) n3bSendFiles(st *hdtScreenState, files []n3bFile) {
 		st.n3b.uploading = "image"
 	}
 	b := herdr.ChatBackendOf(st.backend)
+	machine := hdPaneMachine(st.paneID)
 	go func() {
 		var paths []string
 		failed := ""
@@ -428,7 +429,7 @@ func (a *App) n3bSendFiles(st *hdtScreenState, files []n3bFile) {
 			path := ""
 			if err == nil && b != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-				path, err = b.Upload(ctx, data, mime, name)
+				path, err = b.UploadTo(ctx, data, mime, name, machine)
 				cancel()
 			}
 			if err != nil {

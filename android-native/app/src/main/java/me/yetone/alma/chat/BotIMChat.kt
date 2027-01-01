@@ -65,7 +65,7 @@ import me.yetone.alma.design.Theme
 import me.yetone.alma.personal.BotAuthorMeta
 import me.yetone.alma.personal.BotAvatarCircle
 import me.yetone.alma.personal.HerdrChatMade
-import me.yetone.alma.personal.PersonalHerdrCard
+import me.yetone.alma.personal.HerdrChatRows
 import me.yetone.alma.support.RemoteImage
 
 /** One message of the messenger stream. */
@@ -84,6 +84,8 @@ data class BotIMRow(
      *  in a tool output, which these threads never draw (yetone, 12-22: the
      *  main conversation, now Alma's DM, lost them). */
     val chats: List<HerdrChatMade> = emptyList(),
+    /** Interactive artifact cards (widgetRenderer / `alma send widget`) emitted by the bot. */
+    val widgets: List<Part> = emptyList(),
     /** The bot that wrote it, for the avatar and the name row. */
     val author: BotAuthorMeta?,
     /** The first of its run: it carries the avatar and the name. */
@@ -158,11 +160,12 @@ object BotIMChat {
             val text = visibleText(m)
             val files = files(m)
             val chats = if (m.role == MessageRole.Assistant) HerdrChatMade.find(m.parts) else emptyList()
+            val widgets = if (m.role == MessageRole.Assistant) m.parts.filter { it.widgetHTML != null } else emptyList()
             val stocking = Christmas.marked(m)
             // A voice note, or a reply read aloud, is a bubble even with no
             // words (Discord: October); a reply that only ran `alma herdr`
-            // draws as its cards.
-            if (m.role == MessageRole.System || hidden(m) || (text.isEmpty() && files.isEmpty() && m.metadata.voice == null && chats.isEmpty() && !stocking)) {
+            // or sent a widget card draws as its cards.
+            if (m.role == MessageRole.System || hidden(m) || (text.isEmpty() && files.isEmpty() && m.metadata.voice == null && chats.isEmpty() && widgets.isEmpty() && !stocking)) {
                 out.add(null)
                 continue
             }
@@ -183,6 +186,7 @@ object BotIMChat {
                     files = files,
                     self = m.role == MessageRole.User,
                     chats = chats,
+                    widgets = widgets,
                     author = if (m.role == MessageRole.Assistant) BotAuthorMeta.from(m.metadata.raw["botAuthor"]) else null,
                     head = !same,
                     tail = true,
@@ -299,9 +303,9 @@ fun BotIMRowView(row: BotIMRow, group: Boolean, live: Boolean = false) {
                     Spacer(Modifier.width(BotIMChat.FACE_GAP.dp))
                 }
                 Column(
-                    // A herdr card keeps 40dp clear at its end; the room lets
-                    // it show at the bubble's width.
-                    Modifier.widthIn(max = if (row.chats.isEmpty()) bubbleMax else bubbleMax + 40.dp),
+                    // A widget keeps 40dp clear at its end; the room lets it
+                    // show wider than a short bubble.
+                    Modifier.widthIn(max = if (row.widgets.isEmpty()) bubbleMax else bubbleMax + 40.dp),
                     horizontalAlignment = if (row.self) Alignment.End else Alignment.Start,
                 ) {
                     val author = row.author
@@ -310,7 +314,7 @@ fun BotIMRowView(row: BotIMRow, group: Boolean, live: Boolean = false) {
                             Modifier.padding(start = 2.dp, bottom = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            T(author.name, IosFont.caption, Theme.Text.secondary, Modifier.alignByBaseline(), maxLines = 1)
+                            T(author.name, IosFont.caption, Theme.Text.secondary, Modifier.alignByBaseline(), maxLines = 1, verbatim = true)
                             // The harness and the model it was written with: a
                             // room said only who (X: @ycyc0421).
                             author.ran?.let {
@@ -321,7 +325,12 @@ fun BotIMRowView(row: BotIMRow, group: Boolean, live: Boolean = false) {
                     if (row.text.isNotEmpty() || row.stocking || row.files.isNotEmpty() || message.metadata.voice != null) {
                         IMBubble(row, group, live, Modifier.widthIn(max = bubbleMax).contextMenuAnchor(anchor).longPressMenu { menu = true })
                     }
-                    row.chats.forEach { Box(Modifier.padding(top = 6.dp)) { PersonalHerdrCard(it) } }
+                    if (row.chats.isNotEmpty()) HerdrChatRows(row.chats, Modifier.padding(top = 6.dp).widthIn(max = bubbleMax))
+                    row.widgets.forEach { part ->
+                        part.widgetHTML?.let { html ->
+                            Box(Modifier.fillMaxWidth().padding(top = 6.dp)) { WidgetView(part, html) }
+                        }
+                    }
                     // The emoji put on it, under the bubble; a tap takes one off.
                     if (message.metadata.reactions.isNotEmpty()) {
                         Box(Modifier.padding(top = 4.dp)) { ReactionChips(message) }
@@ -397,7 +406,7 @@ private fun IMQuote(reply: ReplyTo, self: Boolean) {
     ) {
         Box(Modifier.padding(vertical = 5.dp).padding(start = 6.dp).width(3.dp).fillMaxHeight().clip(RoundedCornerShape(50)).background(ink.copy(alpha = 0.7f)))
         Column(Modifier.padding(start = 8.dp, end = 10.dp, top = 5.dp, bottom = 5.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            if (name != null) T(name, IosFont.caption.semibold, ink, maxLines = 1)
+            if (name != null) T(name, IosFont.caption.semibold, ink, maxLines = 1, verbatim = true)
             T(reply.excerpt.ifEmpty { "Attachment" }, IosFont.caption, body, maxLines = 2)
         }
     }
@@ -459,7 +468,8 @@ private fun IMBubble(row: BotIMRow, group: Boolean, live: Boolean, modifier: Mod
                         Box(Modifier.clip(RoundedCornerShape(12.dp))) { RemoteImage(it.url, parts = it.parts) }
                     }
                 } else {
-                    ChatFilePart(p)
+                    // The bubble is its surface.
+                    ChatFilePart(p, FileLook.InBubble, ink)
                 }
             }
         }

@@ -373,7 +373,8 @@ func (s *Server) turnPlainChat(ctx context.Context, db *sql.DB, threadID string,
 	res *threadshttp.TurnMessagesResult) bool {
 	in := turnprep.PlainChatInputs{ToolKeys: e.ToolKeys, EnabledMCP: e.EnabledMCP, HasSource: jsonx.Truthy(e.SourceValue()),
 		ACP: bi.ACP, Headless: bi.Headless, Isolated: bi.Isolated, Messages: res.Prompt,
-		Lead: s.leads != nil && s.leads.IsLeadThread(threadID)}
+		NamedSkillIDs: turnprep.NamedSkillIDs(res.UserMeta),
+		Lead:          s.leads != nil && s.leads.IsLeadThread(threadID)}
 	if !turnprep.PlainChat(in) { // before the reads below: most turns stop here
 		return false
 	}
@@ -501,6 +502,9 @@ func (s *Server) turnSkillsBody(ctx context.Context, db *sql.DB, threadID, prepa
 	}
 	in := turnprep.SkillsBodyInputs{ThreadID: threadID, HasThread: res.Thread != nil, ForceNoTools: settings.IsImageOnlyModelName(modelID) || bi.PlainChat,
 		ACP: turnModelIsACP(ctx, db, e.Model)} // G279c
+	if !jsonx.Truthy(e.SourceValue()) { // a turn the user's send did not start names none
+		in.NamedSkillIDs = turnprep.NamedSkillIDs(res.UserMeta)
+	}
 	if bi.Workspace.Path != nil {
 		in.WorkspacePath = *bi.Workspace.Path
 	}
@@ -699,6 +703,7 @@ func (s *Server) toolsFrameBodies(ctx context.Context, threadID, id string) (map
 		}
 		c := *q.ToolsFrame
 		c.SkillIDs, c.SkillsWhy, c.RequiredTools = q.SkillIDs, q.SkillsWhy, q.SkillsRequired
+		c.AutoRequiredTools, c.PickedRequiredTools = q.SkillsAutoTools, q.SkillsPickedTools
 		if q.ToolsAnalysis != nil {
 			a := *q.ToolsAnalysis
 			c.Analysis = &a

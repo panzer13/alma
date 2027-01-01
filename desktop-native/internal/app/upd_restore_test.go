@@ -553,6 +553,20 @@ func TestUpdRestoreTeamBoardsLegionAndScreen(t *testing.T) {
 		if after.cvRoute() != herdr.ScreenRoute("mini") || after.hds.reg.State().Selected != "mini" {
 			t.Fatalf("screen restore = route:%q host:%q", after.cvRoute(), after.hds.reg.State().Selected)
 		}
+
+		// A machine's of that one's mesh.
+		updRestoreTestEnv(t)
+		before.cvEnter(herdr.ScreenRoute("mini/box"))
+		before.updSaveRestore()
+		after, drain = updNewQueueApp(t)
+		after.hds.reg = herdr.NewRegistry("http://127.0.0.1:1", remote, hdsPrefs{})
+		t.Cleanup(after.hds.reg.Close)
+		after.hds.reg.Refresh()
+		after.updRestoreArm()
+		drain()
+		if after.cvRoute() != herdr.ScreenRoute("mini/box") || after.hds.reg.State().Selected != "mini" {
+			t.Fatalf("a machine's screen restore = route:%q host:%q", after.cvRoute(), after.hds.reg.State().Selected)
+		}
 	})
 }
 
@@ -1056,7 +1070,7 @@ func TestUpdRestartEntryPointsSaveRestore(t *testing.T) {
 		}
 	})
 
-	// 2. Manual "Restart Now" button (chatview_updater.go & settings_about.go -> updRestartUser).
+	// 2. Manual "Restart now" button (chatview_updater.go & settings_about.go -> updRestartUser).
 	t.Run("manual-user-button", func(t *testing.T) {
 		updRestoreTestEnv(t)
 		updFakeFeed(t, nil, nil)

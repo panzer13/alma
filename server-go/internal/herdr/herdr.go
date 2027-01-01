@@ -28,6 +28,7 @@
 package herdr
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -54,6 +55,7 @@ import (
 	"github.com/yetone/alma/server-go/internal/jsonx"
 	"github.com/yetone/alma/server-go/internal/lazyre"
 	"github.com/yetone/alma/server-go/internal/router"
+	"github.com/yetone/alma/server-go/internal/smartclassify"
 	"github.com/yetone/alma/server-go/internal/toolgroupsummary"
 )
 
@@ -89,6 +91,8 @@ type Service struct {
 	// DoneChanged tells the Go Runtime's hub the updated tab→markedMs map
 	// (done.go); nil: no Done here.
 	DoneChanged DoneChanged
+	// OnTabs hears each TabsSeen, for the inbox.
+	OnTabs func()
 	// MainChats is the panes of swarms' workers and leads' threads, each
 	// with its main chat's (tabwatch.go); nil: none.
 	MainChats func() map[string]string
@@ -117,9 +121,32 @@ type Service struct {
 	// StepSummaries persists and generates human-readable step group titles
 	// for Herdr chats (POST /api/herdr/step-summaries).
 	StepSummaries *toolgroupsummary.Service
+	// SmartCategories owns AI-driven semantic grouping for Herdr chats
+	// (GET/PUT /api/herdr/smart-categories, POST /api/herdr/smart-categories/classify).
+	SmartCategories *smartclassify.Service
+	// SmartCategoriesChanged broadcasts smart category state changes on /ws/herdr.
+	SmartCategoriesChanged func(ctx context.Context, state *jsonx.Object) error
+	// HandoffPane runs a Herdr-to-Herdr handoff (wired to lead.Service.Handoff).
+	HandoffPane HandoffPaneFunc
+	// QuotaAccounts reads local agent quota snapshots for failover selection.
+	QuotaAccounts func(ctx context.Context) []QuotaSnapshot
+	// DefaultSignedIn reports agents whose default login is known to be signed in.
+	DefaultSignedIn func(ctx context.Context) map[string]bool
+	// OnPaneHandedOff is notified after a pane is handed off to a replacement pane
+	// (used to update linked Bot Goal tasks, etc.).
+	OnPaneHandedOff func(ctx context.Context, oldPane, newPane string)
+
+	// FromPhone says a request is a phone's, or a device's that is let in no
+	// more: these get nothing of another computer's Alma as a whole
+	// (farprefix.go).
+	FromPhone func(r *http.Request) bool
+
+	farSocketHub farSocketHub // sockets the other Almas have here (farsockets.go)
 
 	chatStreamsMu sync.Mutex
 	chatStreams   map[*ChatStream]struct{}
+
+	farImages farImages
 
 	mutes  muteState
 	pins   pinState
@@ -130,6 +157,7 @@ type Service struct {
 	chat   chatState
 	b88State
 	launches launchState     // POST /api/herdr/launch (launch.go)
+	farPRs   farPRs          // InboxPR on other computers (inboxprs.go)
 	prs      prCache         // GET /api/herdr/prs, POST /api/herdr/pr/merge (prs.go)
 	landed   landedCache     // GET /api/herdr/landed (landed.go)
 	pulls    pullCache       // one pull request by its address, for a lead (pull.go)
@@ -146,6 +174,8 @@ type Service struct {
 
 // Register adds the group's Go routes.
 func (s *Service) Register(r *router.Registry) {
+	r.Around(Group, s.farAround) // who answers for a chat on another computer (farroutes.go)
+	s.registerFarPrefix(r)
 	r.Handle(http.MethodGet, "/api/herdr/image/:name", Group, false, s.image)
 	r.Handle(http.MethodGet, "/api/herdr/file", Group, false, s.file)
 	r.Handle(http.MethodPost, "/api/herdr/upload", Group, true, s.upload)
@@ -154,6 +184,9 @@ func (s *Service) Register(r *router.Registry) {
 	r.Handle(http.MethodPost, "/api/herdr/put", Group, true, s.put) // G23: no herdr, Node idle (g23put.go)
 	if s.StepSummaries != nil {
 		r.Handle(http.MethodPost, "/api/herdr/step-summaries", Group, true, s.stepSummariesRoute)
+	}
+	if s.SmartCategories != nil {
+		s.SmartCategories.Register(r, Group, "/api/herdr/smart-categories")
 	}
 	if s.RPC != nil {
 		r.Handle(http.MethodPost, "/api/herdr/rpc", Group, true, s.rpc)
@@ -288,6 +321,9 @@ func (s *Service) image(w http.ResponseWriter, r *http.Request, _ []byte, _ bool
 	}
 	file := filepath.Join(s.dir(), "images", name)
 	st, err := os.Stat(file)
+	if errors.Is(err, fs.ErrNotExist) && r.Header.Get(farAsker) == "" && s.farImage(r.Context(), name, file) {
+		st, err = os.Stat(file)
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		end(w, http.StatusNotFound)
 		return nil
@@ -543,6 +579,15 @@ func (s *Service) upload(w http.ResponseWriter, r *http.Request, body []byte, ov
 	}
 	rawName, hasName := q["name"]
 	name := uploadName(rawName, hasName)
+	machine := strings.TrimSpace(q["machine"])
+	var machineCall coreCallFn
+	if machine != "" {
+		if s.Runtime == nil || s.Runtime.CoreSource == nil || s.Runtime.CoreSource.client == nil {
+			text(w, r, http.StatusServiceUnavailable, "herdr-core is not running")
+			return nil
+		}
+		machineCall = s.Runtime.CoreSource.client.Call
+	}
 	data := s.dir()
 	if now := s.clock(); now.UnixMilli()-s.uploadsPruned.Load() >= 3_600_000 {
 		s.uploadsPruned.Store(now.UnixMilli())
@@ -575,6 +620,20 @@ func (s *Service) upload(w http.ResponseWriter, r *http.Request, body []byte, ov
 			httpx.JSON(w, r, http.StatusOK, o)
 			return nil
 		}
+		if machine != "" {
+			f, err := os.Open(file)
+			if err != nil {
+				_ = os.Remove(file)
+				return uploadFail(w, r, err)
+			}
+			dest, err := uploadRemoteMachineFile(machineCall, machine, s.stamp(), name, "", f)
+			_ = f.Close()
+			_ = os.Remove(file)
+			if err != nil {
+				return uploadFail(w, r, err)
+			}
+			return pathAnswer(w, r, dest)
+		}
 		dir := filepath.Join(data, "uploads", s.stamp())
 		dest := filepath.Join(dir, name)
 		if err := uploadMkdir(dir); err != nil {
@@ -596,6 +655,13 @@ func (s *Service) upload(w http.ResponseWriter, r *http.Request, body []byte, ov
 		return nil
 	}
 	base := s.stamp()
+	if machine != "" {
+		dest, err := uploadRemoteMachineFile(machineCall, machine, base, name, ext, bytes.NewReader(body))
+		if err != nil {
+			return uploadFail(w, r, err)
+		}
+		return pathAnswer(w, r, dest)
+	}
 	dir := filepath.Join(data, "uploads")
 	file := filepath.Join(dir, base+ext)
 	if name != "" {

@@ -580,7 +580,6 @@ private struct TodaySectionHeader: View {
         HStack(spacing: 6) {
             title
                 .font(.system(size: 13, weight: .semibold))
-                .tracking(0.2)
                 .foregroundStyle(count == nil ? Theme.Personal.mutedOnPage : Theme.Personal.ink)
             if let count {
                 Text(verbatim: "\(count)")
@@ -728,7 +727,7 @@ private struct TodayRowView: View {
         HStack(spacing: 6) {
             ForEach(list) { f in
                 if let route = f.route {
-                    SentFileCard(name: f.name, route: route, compact: true)
+                    SentFileCard(name: f.name, route: route, look: .compact)
                 }
             }
             if more > 0 {

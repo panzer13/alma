@@ -39,6 +39,8 @@ import me.yetone.alma.networking.ProjectThreadSort
 import me.yetone.alma.networking.Backend
 import me.yetone.alma.networking.DesktopUpdate
 import me.yetone.alma.settings.DesktopRestart
+import me.yetone.alma.settings.RelaySignIn
+import me.yetone.alma.settings.shows
 import me.yetone.alma.networking.DirectBackend
 import me.yetone.alma.networking.PendingQuestion
 import me.yetone.alma.networking.QuestionAnswer
@@ -91,8 +93,8 @@ class AppModel private constructor(
         const val SIDE_ANSWER_STAYS_MS = 300_000L
         /** What a computer says about chats an aside does not show. */
         val ASIDE_SKIPS = setOf(
-            "lead_changed", "personal_state_changed", "bot_state_changed", "room_state_changed", "thread_read", "pats_updated",
-            "legion_changed", "board_changed", "workspace_created", "workspace_updated", "workspace_deleted",
+            "lead_changed", "personal_state_changed", "personal_topic_started", "bot_state_changed", "room_state_changed", "thread_read", "pats_updated",
+            "legion_changed", "board_changed", "board_run_changed", "card_share_updated", "workspace_created", "workspace_updated", "workspace_deleted", "relay_sign_in",
         )
         /** A drop this soon after coming to the foreground is expected. */
         const val RESUME_DROP_WINDOW_MS = 10_000L
@@ -104,6 +106,7 @@ class AppModel private constructor(
          *  network hiccup. Long enough for one to come back. */
         const val DROP_HOLD_MS = 5_000L
         const val ACTIVITY_COALESCE_MS = 20_000L
+        private const val UNREAD_OPENS_INBOX = "inbox.unreadOpens"
     }
 
     /** Main-thread scope: every state write happens here, like @MainActor. */
@@ -126,12 +129,16 @@ class AppModel private constructor(
     private var approvalJob: Job? = null
     /** Tool calls (a Bash command, say) waiting on the user's OK, newest last. */
     var pendingApprovals by mutableStateOf<List<PendingApproval>>(emptyList()); private set
+    /** What Alma's own chats may do without asking. */
+    val toolModes = me.yetone.alma.chat.ToolModes()
     var agents by mutableStateOf<AgentsModel?>(null); private set
     /** The agents on every other paired computer, kept connected beside the
      *  one on screen: the agents page lists them all together, and each
      *  one's actions go to its own computer (X: @Orz_C). */
     var peerAgents by mutableStateOf<Map<String, AgentsModel>>(emptyMap()); private set
     private val peerBackends = HashMap<String, Backend>()
+    /** What waits for the user on every paired computer (inbox/). */
+    val inbox = me.yetone.alma.inbox.InboxModel(scope)
     private val peerApis = HashMap<String, AlmaApi>()
     /** The other computers' side chats, by pairing: see [aside]. */
     private val asides = HashMap<String, AppModel>()
@@ -178,6 +185,7 @@ class AppModel private constructor(
         socket?.redialNow()
         questionSocket?.redialNow()
         approvalSocket?.redialNow()
+        pairing?.id?.let { inbox.feeds[it]?.redialNow() }
     }
 
     /** Bumped whenever the app returns to the foreground so ReconnectingNote resets sleep time. */
@@ -237,6 +245,10 @@ class AppModel private constructor(
     var workspaces by mutableStateOf<List<Workspace>>(emptyList()); private set
     /** The GTD layout's labels (GET /api/thread-labels). */
     var threadLabels by mutableStateOf<List<me.yetone.alma.chat.ThreadLabel>>(emptyList()); private set
+    /** Smart Classification state (/api/smart-categories). */
+    var smartCategories by mutableStateOf(me.yetone.alma.threads.SmartCategoriesState.Empty); private set
+    var smartCategoriesLoaded by mutableStateOf(false); private set
+    private var smartAutoTriggered = false
 
     var pendingPairingLink by mutableStateOf<PairingLink?>(null)
 
@@ -320,6 +332,12 @@ class AppModel private constructor(
     /** The request opens its page over the one showing (Back returns
      *  there), rather than making it the only page. */
     var requestedPush = false
+    /** …and to put it over the inbox, where its row was tapped. */
+    var requestedOverInbox = false
+    /** The inbox is asked for by a tapped notification: a chat's own card,
+     *  or, by the daily reminder, the list. */
+    enum class InboxRequest { Card, List }
+    var requestedInbox by mutableStateOf<InboxRequest?>(null)
     /** What a launcher shortcut asked for (Shortcuts.kt); ThreadsView
      *  opens the page and hands the composer its part. */
     var pendingIntent by mutableStateOf<PendingShortcut?>(null)
@@ -393,6 +411,16 @@ class AppModel private constructor(
     var desktopUpdate by mutableStateOf<DesktopUpdate?>(null); private set
     /** Set while the computer restarts into an update this phone asked for. */
     var desktopRestarting by mutableStateOf<DesktopRestart?>(null); private set
+    /** How the computer's sign-in to the relay stands (null until known). */
+    var relaySignIn by mutableStateOf<RelaySignIn?>(null); private set
+    private var signInBlocks by mutableStateOf(false)
+    /** The phone is offline and that sign-in is why: the relay was reached
+     *  and has no such computer. */
+    val relaySignInBlocks get() = signInBlocks && !status.isOnline
+    /** Settings wears a dot: the computer has an update, or needs signing in
+     *  to the relay again. */
+    val settingsNeedsAttention
+        get() = relaySignIn?.needsSignIn == true || (desktopUpdate?.needsAttention == true && desktopRestarting == null)
     private var desktopUpdatePoll: Job? = null
     /** Asks the computer until it is back from that restart. */
     private var desktopRestartPoll: Job? = null
@@ -431,7 +459,7 @@ class AppModel private constructor(
     private fun notifyBody(): JsonValue {
         val snapshots = listOfNotNull(agents?.snapshot) + peerAgents.values.map { it.snapshot }
         val lang = me.yetone.alma.support.L10n.lang.takeIf { it == "zh" || it == "ko" } ?: "en"
-        return NotifySettings.prefs.body(NotifyPrefs.mirrors(snapshots), lang)
+        return NotifySettings.prefs.body(NotifyPrefs.mirrors(snapshots), lang, settings.shows(me.yetone.alma.settings.Feature.Inbox))
     }
 
     /** The `notify` the computers were last given. */
@@ -542,6 +570,7 @@ class AppModel private constructor(
     private fun launched() {
         Log.app.info("launch ${Log.deviceLine}")
         NotifySettings.onChange = { notifyStateMayChange() }
+        wireInbox()
         pairings = PairingStore.loadAll()
         pairing = pairings.firstOrNull { it.id == PairingStore.activeId } ?: pairings.firstOrNull()
         // Headless screenshot runs reach the Mac directly, like the iOS
@@ -603,6 +632,7 @@ class AppModel private constructor(
         }
         PairingStore.remove(id)
         PairingScoped.forget(id)
+        me.yetone.alma.chat.CardShareStore.reset(id)
         me.yetone.alma.agents.AgentCache.forPairing(id)?.clear()
         me.yetone.alma.chat.ThreadCache.forPairing(id)?.clear()
         pairings = PairingStore.loadAll()
@@ -624,6 +654,9 @@ class AppModel private constructor(
         settingsFresh = false
         workspaces = emptyList()
         threadLabels = emptyList()
+        smartCategories = me.yetone.alma.threads.SmartCategoriesState.Empty
+        smartCategoriesLoaded = false
+        smartAutoTriggered = false
         threadsLoaded = false
         trash = null
         trashUnsupported = false
@@ -642,8 +675,12 @@ class AppModel private constructor(
         newReplies.reset()
         personalRuns.reset()
         boards.reset()
+        me.yetone.alma.chat.CardShareStore.reset(null)
+        pairing?.id?.let { me.yetone.alma.chat.CardShareStore.invalidateLoaded(it) }
         requestedThreadId = null
         requestedPush = false
+        requestedOverInbox = false
+        requestedInbox = null
         composerIntent = null
         shareDraft = null
         landOnAnswerThreadId = null
@@ -651,6 +688,8 @@ class AppModel private constructor(
         pushCapable = null
         pushBlocked = null
         desktopUpdate = null
+        relaySignIn = null
+        signInBlocks = false
         desktopRestarting = null
         desktopUpdatePoll?.cancel()
         desktopUpdatePoll = null
@@ -770,6 +809,7 @@ class AppModel private constructor(
         approvalSocket = null
         pendingQuestions = emptyList()
         pendingApprovals = emptyList()
+        toolModes.clear()
         return CoroutineScope(Dispatchers.IO).launch {
             runCatching { s?.stop() }
             runCatching { q?.stop() }
@@ -1030,7 +1070,11 @@ class AppModel private constructor(
     /** One agents link per other paired computer: started for each new one,
      *  stopped for one forgotten or now on screen (it has the main link then). */
     fun syncPeerAgents() {
-        if (devPeers.isNotEmpty()) return
+        if (devPeers.isEmpty()) linkPeers()
+        syncInbox()
+    }
+
+    private fun linkPeers() {
         val want = peerPairings.map { it.id }.toSet()
         val next = peerAgents.toMutableMap()
         for ((id, model) in peerAgents) {
@@ -1051,12 +1095,86 @@ class AppModel private constructor(
             next[p.id] = model
             if (b is RelayBackend) {
                 // Back, or moved between the relay and the LAN: dial now.
-                scope.launch { b.tunnel.observeRoute { r, _ -> if (r != null) scope.launch { model.redialNow() } } }
+                scope.launch { b.tunnel.observeRoute { r, _ -> if (r != null) scope.launch { model.redialNow(); inbox.feeds[p.id]?.redialNow() } } }
             }
             model.start()
             registerPushOn(b, p.link)
         }
         peerAgents = next
+    }
+
+    /** The inbox follows the computers there are links to. */
+    private fun syncInbox() {
+        if (isAside) return
+        val links = listOfNotNull(pairing?.id?.let { id -> backend?.let { id to it } }) +
+            peerPairings.mapNotNull { p -> peerBackends[p.id]?.let { p.id to it } }
+        inbox.use(links.map { (id, b) ->
+            val had = inbox.feeds[id]
+            // The same computer over another link: on screen now, or no longer.
+            if (had != null && had.backend === b) had
+            else me.yetone.alma.inbox.InboxFeed(id, b, me.yetone.alma.agents.AgentCache.forPairing(id), scope, had?.list)
+        })
+    }
+
+    /** What the inbox tells the rest of the app. */
+    private fun wireInbox() {
+        inbox.paneRead = { computer, pane -> (if (computer == pairing?.id) agents else peerAgents[computer])?.markRead(pane) }
+        inbox.left = { rows ->
+            // A card with no chat of its own was never told of.
+            for ((computer, of) in rows.filter { it.item.open.pane.isNotEmpty() || it.item.open.threadId.isNotEmpty() }.groupBy { it.computer }) {
+                PushCenter.removeGone(of.map { me.yetone.alma.inbox.InboxGone.of(it.item) }, pairings.firstOrNull { it.id == computer }?.pushKey)
+            }
+        }
+    }
+
+    /** The name of the computer a row of the inbox is on. */
+    fun inboxComputer(id: String): String = pairings.firstOrNull { it.id == id }?.title.orEmpty()
+
+    /** The bot whose chat a row is, on the computer whose bots are here. */
+    fun inboxBot(row: me.yetone.alma.inbox.InboxRow): me.yetone.alma.personal.BotProfile? =
+        if (row.item.source == me.yetone.alma.networking.InboxItem.Source.Bot && row.computer == pairing?.id) bots.dmBot(row.item.open.threadId) else null
+
+    /** A card with no chat of its own: its board comes up with the card open. */
+    private fun openBoardCard(o: me.yetone.alma.networking.InboxItem.Open, computer: String) {
+        val here = computer == pairing?.id
+        requestedOverInbox = true
+        val route = me.yetone.alma.agents.AgentRoute.board(o.boardId)
+        if (here || peerAgents[computer] != null) {
+            boards.show(if (here) null else computer, computer)
+            open(route)
+        } else open(route, pairings.firstOrNull { it.id == computer }?.pushKey)
+        // After: another computer coming on screen starts its boards anew.
+        boards.wanted = me.yetone.alma.agents.BoardStore.Wanted(o.boardId, o.cardId)
+    }
+
+    /** A row's own chat, over the inbox: Back returns to it. [ask]: the one on
+     *  its card, which may be of a thread the chat leads. */
+    fun openInboxChat(row: me.yetone.alma.inbox.InboxRow, ask: me.yetone.alma.networking.InboxAsk? = null) {
+        if (row.item.open.cardId.isNotEmpty()) return openBoardCard(row.item.open, row.computer)
+        val ref = ask?.ref ?: row.item.key
+        val pane = if (ref.startsWith("herdr:")) ref.substring(6) else if (ref == row.item.key) row.item.open.pane else ""
+        val id = when {
+            pane.isNotEmpty() -> me.yetone.alma.agents.AgentRoute.pane(pane)
+            ref.startsWith("alma:") -> ref.substring(5)
+            else -> row.item.open.threadId
+        }
+        if (id.isEmpty()) return
+        requestedOverInbox = true
+        open(id, pairings.firstOrNull { it.id == row.computer }?.pushKey)
+    }
+
+    /** A notification tapped where unread messages open in the inbox: its
+     *  card comes up instead of its chat, once the list has it. A cold launch
+     *  has only the list of last time, so it is waited for, not for long: one
+     *  that was read meanwhile opens its chat. */
+    fun openInInbox(ref: String, mac: String?, orElse: () -> Unit) {
+        val computer = if (mac.isNullOrEmpty()) pairing?.id else pairings.firstOrNull { it.pushKey == mac }?.id
+        if (computer == null || isAside || !unreadOpensInbox || !inboxShown) return orElse()
+        if (inbox.open(computer, ref)) { requestedInbox = InboxRequest.Card; return }
+        scope.launch {
+            inbox.feeds[computer]?.refreshed()
+            if (inbox.open(computer, ref)) requestedInbox = InboxRequest.Card else orElse()
+        }
     }
 
     /** The pairing a push came from when it isn't the computer on screen. */
@@ -1077,6 +1195,8 @@ class AppModel private constructor(
                 model.kick()
             }
         }
+        // A tunnel is proved alive or torn down, which ends its sockets.
+        inbox.resume { id -> (if (id == pairing?.id) backend else peerBackends[id]) is RelayBackend }
     }
 
     /** Design mockups: a stand-in computer beside the one on screen. */
@@ -1088,9 +1208,10 @@ class AppModel private constructor(
 
     /** Design mockups: the computer on screen's agents, with no computer;
      *  [asBackend]: its backend answers the pages too (a chat's transcript). */
-    internal fun devUseAgents(model: AgentsModel, asBackend: Boolean = false) {
+    internal fun devUseAgents(model: AgentsModel, asBackend: Boolean = false, pictures: Boolean = false) {
         agents = model
         if (asBackend) backend = model.backend
+        if (pictures) api = AlmaApi(model.backend)
     }
 
     fun disconnect() {
@@ -1115,6 +1236,7 @@ class AppModel private constructor(
         api = null
         leaveChats()
         bots.clear()
+        syncInbox()
     }
 
     /** Foreground / network change: the tunnel is usually dead by now. */
@@ -1259,6 +1381,7 @@ class AppModel private constructor(
             learnMacName(api)
             bots.scheduleRefresh(api, restart = true)
             scope.launch { refreshDesktopUpdate() }
+            scope.launch { refreshRelaySignIn() }
             // This Mac is reachable: tell it where to push.
             registerPushDevice()
             AlmaMessagingService.fetchToken { t -> scope.launch { didReceivePushToken(t) } }
@@ -1287,6 +1410,56 @@ class AppModel private constructor(
                 status = ConnectionStatus.Offline(me.yetone.alma.support.ErrorText.of(e, "Couldn't connect"))
             }
         }
+    }
+
+    // The computer's sign-in to the relay
+
+    /**
+     * Asks the computer how its sign-in stands (on every connect and
+     * reconnect; `relay_sign_in` says when it changes). One too old to say
+     * is asked about at the relay, when the phone is here without it.
+     */
+    suspend fun refreshRelaySignIn() {
+        signInBlocks = false
+        val api = api ?: return
+        // A phone paired on the LAN alone never goes through the relay.
+        if (pairing?.link?.e2e == false) return
+        try {
+            val s = api.relaySignIn()
+            if (this.api === api) relaySignIn = s
+        } catch (e: me.yetone.alma.networking.ApiError) {
+            if (e.status != 404 || this.api !== api) return
+            val p = pairing
+            if (p == null || !p.link.e2e || route != TunnelRoute.Direct) {
+                // Here through the relay: it has let the computer in.
+                relaySignIn = null
+                return
+            }
+            val r = me.yetone.alma.pairing.PairingPresenceProbe.probeWithIdentity(p.link)
+            if (this.api === api) relaySignIn = RelaySignIn.settle(relaySignIn, r.presence, r.signInExpired).known
+        } catch (e: Throwable) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+        }
+    }
+
+    /**
+     * While the link is down: asks the relay whether it is the computer's
+     * sign-in that keeps the phone out, not the network.
+     */
+    suspend fun checkRelaySignIn() {
+        val p = pairing ?: return
+        if (!p.link.e2e || status.isOnline) return
+        val r = me.yetone.alma.pairing.PairingPresenceProbe.probeWithIdentity(p.link)
+        if (pairing?.id != p.id || status.isOnline) return
+        takeRelayAnswer(r.presence, r.signInExpired)
+    }
+
+    internal fun takeRelayAnswer(presence: me.yetone.alma.pairing.PairingPresence?, signInExpired: Boolean) {
+        val s = RelaySignIn.settle(relaySignIn, presence, signInExpired)
+        relaySignIn = s.known
+        signInBlocks = s.blocks
+        val known = s.known
+        if (s.blocks && known != null && status is ConnectionStatus.Offline) status = ConnectionStatus.Offline(known.offlineReason)
     }
 
     // The computer's Alma update
@@ -1365,7 +1538,7 @@ class AppModel private constructor(
      * Asks the computer every two seconds until it is back from the restart:
      * nothing else would. Through the relay the phone's own link may outlive
      * the computer's restart, so no connect or resume comes to ask again, and
-     * Settings said "Restarting to Update…" beside the old version long after
+     * Settings said "Restarting to update…" beside the old version long after
      * the computer was back on the new one.
      */
     private fun followDesktopRestart(restart: DesktopRestart) {
@@ -1635,6 +1808,81 @@ class AppModel private constructor(
         scope.launch { refreshActiveLeads() }
     }
 
+    fun resetSmartAutoTrigger() {
+        smartAutoTriggered = false
+    }
+
+    suspend fun loadSmartCategories(autoClassify: Boolean = false) {
+        val api = api ?: return
+        try {
+            val state = api.smartCategories()
+            smartCategories = state
+            smartCategoriesLoaded = true
+            if (autoClassify && !smartAutoTriggered && !state.running && state.errorCode != "no_tool_model") {
+                val activeIds = threads.asSequence().filter { !it.isArchived && !it.isHidden }.map { it.id }.toList()
+                if (state.hasUnassigned(activeIds)) {
+                    smartAutoTriggered = true
+                    classifySmartCategories("incremental")
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
+    }
+
+    suspend fun classifySmartCategories(mode: String = "recluster") {
+        val api = api ?: return
+        smartCategories = smartCategories.copy(running = true, error = "", errorCode = "")
+        try {
+            smartCategories = api.classifySmartCategories(mode, me.yetone.alma.threads.smartClassifyLanguageTag())
+            smartCategoriesLoaded = true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            smartCategories = smartCategories.copy(
+                running = false,
+                error = me.yetone.alma.support.ErrorText.of(e, e.message ?: "Smart classification failed."),
+                errorCode = "failed",
+            )
+        }
+    }
+
+    suspend fun assignSmartCategory(threadId: String, categoryId: String) {
+        val api = api ?: return
+        try {
+            smartCategories = api.assignSmartCategory(threadId, categoryId)
+            smartCategoriesLoaded = true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
+    }
+
+    suspend fun renameSmartCategory(id: String, name: String) {
+        val api = api ?: return
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) return
+        try {
+            smartCategories = api.renameSmartCategory(id, trimmed)
+            smartCategoriesLoaded = true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
+    }
+
+    suspend fun removeSmartCategory(id: String) {
+        val api = api ?: return
+        try {
+            smartCategories = api.removeSmartCategory(id)
+            smartCategoriesLoaded = true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+        }
+    }
+
     fun isThreadWorking(thread: ChatThread): Boolean =
         thread.isGenerating || thread.id in generatingIds || thread.id in subagentWorkingIds || thread.id in workingLeadIds
 
@@ -1821,6 +2069,8 @@ class AppModel private constructor(
     private fun adoptSettings(s: AppSettings) {
         settings = s
         settingsFresh = true
+        Defaults.set(UNREAD_OPENS_INBOX, s.unreadOpensInbox)
+        notifyStateMayChange()
         macProjectOrderKey?.let { Defaults.setStringList(it, s.projectOrder) }
         macProjectThreadSortKey?.let { Defaults.set(it, s.projectThreadSort.wire) }
         macShowLeadChildrenInUnreadKey?.let { Defaults.set(it, s.showLeadChildrenInUnread) }
@@ -1906,6 +2156,7 @@ class AppModel private constructor(
     fun setFeature(f: me.yetone.alma.settings.Feature, shown: Boolean) {
         val ids = me.yetone.alma.settings.Feature.setting(f, shown, settings.hiddenFeatures)
         settings = settings.copy(hiddenFeatures = ids)
+        notifyStateMayChange()
         settingsFresh = true
         val edit = ++featureEdits
         val api = api ?: return
@@ -1921,6 +2172,47 @@ class AppModel private constructor(
     }
     private var featureEdits = 0
     private var featureSave: kotlinx.coroutines.Job? = null
+
+    /** The inbox has its places in the app: a computer keeps one, and
+     *  Settings → Features to Show has it. */
+    val inboxShown: Boolean get() = inbox.available && settings.shows(me.yetone.alma.settings.Feature.Inbox)
+
+    /** A notification opens its message in the inbox, as last heard: a tap
+     *  that starts the app comes before the computer's settings do. */
+    val unreadOpensInbox: Boolean get() = if (settingsFresh) settings.unreadOpensInbox else Defaults.bool(UNREAD_OPENS_INBOX)
+
+    /** Where an unread message opens (Settings → Opening): sent as the
+     *  features are. */
+    fun setUnreadOpens(inbox: Boolean) {
+        settings = settings.copy(unreadOpensInbox = inbox)
+        settingsFresh = true
+        Defaults.set(UNREAD_OPENS_INBOX, inbox)
+        saveInboxSetting { it.setUnreadOpens(inbox) }
+    }
+
+    /** When the computer says once a day what waits ("HH:MM", "" never). */
+    fun setInboxReminder(at: String) {
+        settings = settings.copy(inboxReminder = at)
+        settingsFresh = true
+        saveInboxSetting { it.setInboxReminder(at) }
+    }
+
+    /** Sent one after another; only the last one's answer is taken, what was
+     *  picked since would jump back. */
+    private fun saveInboxSetting(send: suspend (AlmaApi) -> AppSettings) {
+        val edit = ++inboxSettingEdits
+        val api = api ?: return
+        val before = inboxSettingSave
+        inboxSettingSave = scope.launch {
+            before?.join()
+            if (this@AppModel.api !== api) return@launch
+            val updated = runCatching { send(api) }.getOrNull()
+            if (edit != inboxSettingEdits || this@AppModel.api !== api) return@launch
+            if (updated != null) adoptSettings(updated) else refreshSettings()
+        }
+    }
+    private var inboxSettingEdits = 0
+    private var inboxSettingSave: kotlinx.coroutines.Job? = null
 
     /** Settings → Tool Model or Live translation → Model
      *  (settings/BackgroundModel.kt); null: none set. Two picked in a row are
@@ -2692,32 +2984,71 @@ class AppModel private constructor(
 
     fun pendingQuestions(threadId: String) = pendingQuestions.filter { it.threadId == threadId }
 
-    private fun handleQuestion(e: HandoffEvent) {
+    /** What the chat [threadId] shows over its composer to answer: all it
+     *  waits on, and in the [personal] chat what Alma's background runs ask. */
+    fun composerQuestions(threadId: String, personal: Boolean): List<PendingQuestion> = composerAsks(pendingQuestions, threadId, personal)
+
+    private fun <T : me.yetone.alma.networking.AsksInChat> composerAsks(all: List<T>, threadId: String, personal: Boolean): List<T> {
+        if (all.isEmpty()) return emptyList()
+        if (!personal) return me.yetone.alma.chat.composerApprovals(all, threadId)
+        val runThreads = personalRuns.byThread.keys
+        return me.yetone.alma.chat.composerApprovals(all, threadId) { t -> t in runThreads || threads.any { it.id == t && it.isBackgroundRun } }
+    }
+
+    private val questionDrafts = HashMap<String, List<QuestionAnswer>>()
+    private val questionRefresh = me.yetone.alma.networking.PendingRefresh<PendingQuestion> { it.requestId }
+    private val approvalRefresh = me.yetone.alma.networking.PendingRefresh<PendingApproval> { it.requestId }
+
+    /** The answers begun for a question, one for each it asks. */
+    fun questionDraft(q: PendingQuestion): List<QuestionAnswer> =
+        questionDrafts[q.requestId]?.takeIf { it.size == q.questions.size } ?: q.questions.map { QuestionAnswer() }
+
+    /** Kept until the question is over: leaving the chat, a lost link or a
+     *  send that failed takes nothing away. */
+    fun keepQuestionDraft(answers: List<QuestionAnswer>, requestId: String) {
+        if (answers.any { it.isAnswered }) questionDrafts[requestId] = answers else questionDrafts.remove(requestId)
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal fun seedQuestionsForTesting(list: List<PendingQuestion>) { pendingQuestions = list }
+
+    @androidx.annotation.VisibleForTesting
+    internal fun handleQuestion(e: HandoffEvent) {
         when (e) {
             is HandoffEvent.Connected -> scope.launch { refreshPendingQuestions() }
             is HandoffEvent.Show -> {
                 val question = PendingQuestion.from(e.request) ?: return
+                questionRefresh.shown(question)
                 val list = pendingQuestions.toMutableList()
                 val i = list.indexOfFirst { it.requestId == question.requestId }
                 if (i >= 0) list[i] = question else { list.add(question); PushCenter.noteQuestion(this, question) }
                 pendingQuestions = list
             }
-            is HandoffEvent.Resolved -> pendingQuestions = pendingQuestions.filter { it.requestId != e.requestId }
+            is HandoffEvent.Resolved -> {
+                questionRefresh.resolved(e.requestId)
+                pendingQuestions = pendingQuestions.filter { it.requestId != e.requestId }
+                questionDrafts.remove(e.requestId)
+            }
+            is HandoffEvent.Mode -> {}
         }
     }
 
     /** What waits for an answer, asked again: a card that came while the
      *  phone slept or its socket was down is there when the chat opens. */
     private fun refreshPending() {
-        scope.launch {
-            refreshPendingApprovals()
-            refreshPendingQuestions()
-        }
+        // Each on its own: a list that takes a few tries doesn't hold up the other.
+        scope.launch { refreshPendingApprovals() }
+        scope.launch { refreshPendingQuestions() }
     }
 
     private suspend fun refreshPendingQuestions() {
-        val api = api ?: return
-        runCatching { api.pendingQuestions() }.getOrNull()?.let { if (this.api === api) pendingQuestions = it }
+        questionRefresh.run(ask = {
+            val api = api
+            api?.let { runCatching { it.pendingQuestions() }.getOrNull() }?.takeIf { this.api === api }
+        }) { list ->
+            pendingQuestions = list
+            questionDrafts.keys.retainAll(list.mapTo(HashSet()) { it.requestId })
+        }
     }
 
     suspend fun answerQuestion(q: PendingQuestion, answers: List<QuestionAnswer>?) {
@@ -2731,9 +3062,9 @@ class AppModel private constructor(
             if (this.api === api && pendingQuestions.none { it.requestId == q.requestId }) {
                 pendingQuestions = pendingQuestions + q
             }
-            refreshPendingQuestions()
+            scope.launch { refreshPendingQuestions() }
         } else if (res.getOrNull() != true) {
-            refreshPendingQuestions()
+            scope.launch { refreshPendingQuestions() }
         }
     }
 
@@ -2749,33 +3080,37 @@ class AppModel private constructor(
     /** What the chat [threadId] shows over its composer to Allow or Deny:
      *  all it waits on, and in the [personal] chat what Alma's background
      *  runs wait on too (Discord: fan). */
-    fun composerApprovals(threadId: String, personal: Boolean): List<PendingApproval> {
-        if (pendingApprovals.isEmpty()) return emptyList()
-        if (!personal) return me.yetone.alma.chat.composerApprovals(pendingApprovals, threadId)
-        val runThreads = personalRuns.byThread.keys
-        return me.yetone.alma.chat.composerApprovals(pendingApprovals, threadId) { t -> t in runThreads || threads.any { it.id == t && it.isBackgroundRun } }
-    }
+    fun composerApprovals(threadId: String, personal: Boolean): List<PendingApproval> = composerAsks(pendingApprovals, threadId, personal)
 
-    private fun handleApproval(e: HandoffEvent) {
+    @androidx.annotation.VisibleForTesting
+    internal fun handleApproval(e: HandoffEvent) {
         when (e) {
-            is HandoffEvent.Connected -> scope.launch { refreshPendingApprovals() }
+            is HandoffEvent.Connected -> {
+                scope.launch { refreshPendingApprovals() }
+                toolModes.connected()
+            }
             is HandoffEvent.Show -> {
                 val a = PendingApproval.from(e.request) ?: return
+                approvalRefresh.shown(a)
                 val list = pendingApprovals.toMutableList()
                 val i = list.indexOfFirst { it.requestId == a.requestId }
                 if (i >= 0) list[i] = a else { list.add(a); PushCenter.noteApproval(this, a) }
                 pendingApprovals = list
             }
             is HandoffEvent.Resolved -> {
+                approvalRefresh.resolved(e.requestId)
                 PushCenter.removeApproval(e.requestId)
                 pendingApprovals = pendingApprovals.filter { it.requestId != e.requestId }
             }
+            is HandoffEvent.Mode -> me.yetone.alma.chat.ToolMode.of(e.mode)?.let { if (e.threadId.isEmpty()) toolModes.heardDefault(it) else toolModes.heard(e.threadId, it) }
         }
     }
 
     private suspend fun refreshPendingApprovals() {
-        val api = api ?: return
-        runCatching { api.pendingApprovals() }.getOrNull()?.let { if (this.api === api) pendingApprovals = it }
+        approvalRefresh.run(ask = {
+            val api = api
+            api?.let { runCatching { it.pendingApprovals() }.getOrNull() }?.takeIf { this.api === api }
+        }) { pendingApprovals = it }
     }
 
     /** "Run every tool without asking from now on": commits optimistically at
@@ -2859,6 +3194,7 @@ class AppModel private constructor(
                 // while the link was down: its version and updater are asked
                 // again, not kept from before.
                 if (threadsLoaded) scope.launch { refreshDesktopUpdate() }
+                if (threadsLoaded) scope.launch { refreshRelaySignIn() }
                 if (!isAside) {
                     // Runs may have moved on while the link was down.
                     personalRuns.changed(api)
@@ -2981,6 +3317,8 @@ class AppModel private constructor(
                 }
             }
             "lead_changed" -> scope.launch { refreshActiveLeads() }
+            // Expired, refused or signed in again on the computer.
+            "relay_sign_in" -> if (pairing?.link?.e2e != false) RelaySignIn.of(e.data)?.let { relaySignIn = it }
             "thread_created", "thread_updated" -> {
                 val t = ChatThread.from(e.data)
                 // A herdr follow-up posts back to the main conversation: not listed (X: @khoilv).
@@ -3014,12 +3352,20 @@ class AppModel private constructor(
             }
             // A run started, moved on, finished or is waiting: the chips refetch.
             "personal_state_changed" -> personalRuns.changed(api)
+            // The topic changed: her conversation goes on in a new one.
+            "personal_topic_started" -> {
+                val from = e.data["fromThreadId"]?.string
+                val to = e.data["threadId"]?.string
+                if (from != null && to != null) me.yetone.alma.personal.AlmaMain.follow(this, from, to)
+            }
             "bot_state_changed", "room_state_changed" -> {
                 if (e.type == "room_state_changed") bots.handleRoomChanged(e.data)
                 bots.scheduleRefresh(api)
             }
             // A card moved, a chat it follows changed, a board was added: refetch.
             "board_changed" -> boards.changed(e.data["boardId"]?.string, api)
+            "board_run_changed" -> boards.runChanged(e.data["boardId"]?.string, e.data["cardId"]?.string, api)
+            "card_share_updated" -> me.yetone.alma.chat.CardShareStore.applyEvent(e.data, computer = pairing?.id)
             // Read on another device: not a new reply here any more.
             "thread_read" -> e.threadId?.let { PushCenter.removeReply(it); newReplies.readElsewhere(it) }
             // A pat on her face from another device (PersonalPats).
@@ -3030,6 +3376,10 @@ class AppModel private constructor(
             }
             // An operation moved on (a member's state, a question, the spend): the squad bars refetch.
             "legion_changed" -> legionTick++
+            "smart_categories_updated" -> {
+                smartCategories = me.yetone.alma.threads.SmartCategoriesState.from(e.data)
+                smartCategoriesLoaded = true
+            }
             "workspace_created", "workspace_updated", "workspace_deleted" -> scope.launch { refreshWorkspaces() }
         }
         e.threadId?.let { threadModels[it]?.handle(e) }
